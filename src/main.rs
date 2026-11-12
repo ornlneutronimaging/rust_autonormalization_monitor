@@ -278,6 +278,14 @@ struct MonitorApp {
     cfg: Result<config::AutoNormConfig, String>,
     /// Error from the last write attempt, shown until the next successful one.
     write_error: Option<String>,
+    /// Can this user write the shared configuration? Only the VENUS team
+    /// can; for everybody else the ON/OFF button is disabled and the
+    /// opt-in boxes act on `local_opt_ins` (re-checked on refresh).
+    cfg_writable: bool,
+    /// The opt-in flags of a user who cannot write the shared
+    /// configuration: theirs for this session only, seeded from the shared
+    /// file. `None` while the shared configuration is writable.
+    local_opt_ins: Option<config::OptIns>,
 
     /// IPTS folders the current user can access (scanned at startup).
     ipts_list: Result<Vec<String>, String>,
@@ -448,6 +456,8 @@ impl MonitorApp {
             cfg_path: resolve_config_path(),
             cfg: Err("not read yet".to_owned()),
             write_error: None,
+            cfg_writable: true,
+            local_opt_ins: None,
             ipts_list: list_accessible_ipts(Path::new(IPTS_ROOT)),
             ipts_filter: String::new(),
             manual_ipts: String::new(),
@@ -516,6 +526,14 @@ impl MonitorApp {
                 "Shared configuration {} not readable: {e}",
                 app.cfg_path.display()
             )),
+        }
+        if !app.cfg_writable {
+            logger::log(format!(
+                "Shared configuration {} is read-only for {}: auto normalization ON/OFF \
+                 disabled, the opt-ins apply to this session only",
+                app.cfg_path.display(),
+                logger::user_id()
+            ));
         }
         match &app.ipts_list {
             Ok(list) => logger::log(format!(
@@ -1030,7 +1048,9 @@ impl MonitorApp {
                 (&self.cfg, self.ipts.clone(), self.selected_config.clone())
             {
                 let registered = cfg.get("user_autoreduction_config_file").map(Path::new);
-                if cfg.activate && registered != Some(selected.as_path()) {
+                // (Not for a user who cannot write it: the team's
+                // registration stays as it is.)
+                if self.cfg_writable && cfg.activate && registered != Some(selected.as_path()) {
                     let opt_ins = Self::opt_ins_of(cfg);
                     match config::write_full(
                         &self.cfg_path,
@@ -1091,7 +1111,8 @@ impl MonitorApp {
         }
         // The per-run automatic pass needs auto normalization ON and the
         // live reduction opted in (shared `live_reduction` flag).
-        match self.cfg.as_ref().map(|c| c.activate && c.live_reduction) {
+        let live = self.live_enabled();
+        match self.cfg.as_ref().map(|c| c.activate && live) {
             Ok(true) => {
                 if self.run_jobs_from.is_none() {
                     // First look while active: everything already
@@ -2118,6 +2139,21 @@ impl MonitorApp {
         self.cfg_path = resolve_config_path();
         let was_active = self.is_active();
         self.cfg = config::read(&self.cfg_path);
+        self.cfg_writable = config::is_writable(&self.cfg_path);
+        if self.cfg_writable {
+            self.local_opt_ins = None;
+        } else if self.local_opt_ins.is_none() {
+            // Read-only user: start from what the shared file says (kept
+            // unseeded while it is transiently unreadable), theirs to
+            // change for this session from here.
+            match &self.cfg {
+                Ok(cfg) => self.local_opt_ins = Some(Self::opt_ins_of(cfg)),
+                Err(_) if !self.cfg_path.is_file() => {
+                    self.local_opt_ins = Some(config::OptIns::default())
+                }
+                Err(_) => {}
+            }
+        }
         if self.is_active() != was_active {
             logger::log(format!(
                 "Shared configuration {} now says auto normalization {}",
@@ -2599,14 +2635,14 @@ impl MonitorApp {
     /// auto normalization (shared `rolling_combine` flag, false when the
     /// key is absent)?
     fn rolling_enabled(&self) -> bool {
-        self.cfg.as_ref().map(|c| c.rolling_combine).unwrap_or(false)
+        self.opt_ins().rolling_combine
     }
 
     /// Did the user opt the live reduction — every upcoming run normalized
     /// on its own from here — into the auto normalization (shared
     /// `live_reduction` flag, false when the key is absent)?
     fn live_enabled(&self) -> bool {
-        self.cfg.as_ref().map(|c| c.live_reduction).unwrap_or(false)
+        self.opt_ins().live_reduction
     }
 
     /// Did the user opt the live open beams — the configuration's open
@@ -2614,7 +2650,7 @@ impl MonitorApp {
     /// open-beam run(s) as they land — into the tool (shared
     /// `live_open_beams` flag, false when the key is absent)?
     fn live_open_beams_enabled(&self) -> bool {
-        self.cfg.as_ref().map(|c| c.live_open_beams).unwrap_or(false)
+        self.opt_ins().live_open_beams
     }
 
     /// Did the user opt the combined series in — every new sample run
@@ -2622,7 +2658,7 @@ impl MonitorApp {
     /// with the same settings (shared `combine_consecutive` flag, false
     /// when the key is absent)?
     fn combine_enabled(&self) -> bool {
-        self.cfg.as_ref().map(|c| c.combine_consecutive).unwrap_or(false)
+        self.opt_ins().combine_consecutive
     }
 
     /// This tool's opt-in flags of a shared configuration, as one value.
@@ -2637,7 +2673,21 @@ impl MonitorApp {
 
     /// The current opt-in flags (all false without a shared configuration).
     fn opt_ins(&self) -> config::OptIns {
+        // A user who cannot write the shared configuration has their own
+        // flags, for this session.
+        if let Some(local) = self.local_opt_ins {
+            return local;
+        }
         self.cfg.as_ref().map(Self::opt_ins_of).unwrap_or_default()
+    }
+
+    /// Where an opt-in box is saved, for its hover text.
+    fn opt_in_scope(&self) -> &'static str {
+        if self.cfg_writable {
+            "saved in the shared configuration"
+        } else {
+            "for this session only (the shared configuration is read-only for you)"
+        }
     }
 
     /// Opt the rolling windows in/out of the auto normalization: written to
@@ -2700,6 +2750,15 @@ impl MonitorApp {
         opt_ins: config::OptIns,
         set: impl FnOnce(&Path) -> Result<(), String>,
     ) {
+        if !self.cfg_writable {
+            // Read-only user: nothing to save, the flags are theirs for
+            // this session.
+            logger::log("Shared configuration read-only: opt-in kept for this session only");
+            self.local_opt_ins = Some(opt_ins);
+            self.write_error = None;
+            self.refresh();
+            return;
+        }
         let result = if self.cfg_path.is_file() {
             set(&self.cfg_path)
         } else {
@@ -3205,8 +3264,14 @@ impl MonitorApp {
                 .min_size(egui::vec2(260.0, 40.0));
             // Needs an IPTS and a configuration (sections 1 and 2 below).
             let can_turn_on = self.selected_config.is_some();
-            let response = ui.add_enabled(active || can_turn_on, button);
-            let response = if active {
+            let writable = self.cfg_writable;
+            let response = ui.add_enabled(writable && (active || can_turn_on), button);
+            let response = if !writable {
+                response.on_disabled_hover_text(
+                    "Only the VENUS instrument team can turn the auto normalization \
+                     ON or OFF: the shared configuration is read-only for you",
+                )
+            } else if active {
                 response.on_hover_text(
                     "Every upcoming run is normalized automatically — click to turn OFF",
                 )
@@ -3238,13 +3303,26 @@ impl MonitorApp {
                     .color(theme::DANGER),
             );
         }
+        if !self.cfg_writable {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Read-only for {}: only the VENUS instrument team can turn the auto \
+                     normalization ON or OFF. The options of 4. and 5. below apply to \
+                     this session only; you can still normalize runs by hand.",
+                    logger::user_id()
+                ))
+                .color(theme::text_emphasis(ui.visuals()))
+                .small(),
+            );
+        }
         // The shared config may point at another IPTS/config than the
         // one selected here — make that visible.
         if active {
             if let Ok(cfg) = &self.cfg {
                 let reg_ipts = cfg.get("ipts").unwrap_or("?");
                 let reg_file = cfg.get("user_autoreduction_config_file").unwrap_or("?");
-                let windows = match (cfg.live_reduction, cfg.rolling_combine) {
+                let opt_ins = self.opt_ins();
+                let windows = match (opt_ins.live_reduction, opt_ins.rolling_combine) {
                     (true, true) => " — live reduction + rolling combine & compare windows",
                     (true, false) => " — live reduction only",
                     (false, true) => " — rolling combine & compare windows only",
@@ -3329,19 +3407,20 @@ impl MonitorApp {
     /// every new NeXus (live / hybrid mode) or by hand.
     fn windows_section(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            let scope = self.opt_in_scope();
             let mut opted_in = self.rolling_enabled();
             let response = ui
                 .checkbox(
                     &mut opted_in,
                     theme::section_heading("4. Rolling combine & compare (NeuNorm)"),
                 )
-                .on_hover_text(
-                    "Opt-in, saved in the shared configuration: when checked, the \
+                .on_hover_text(format!(
+                    "Opt-in, {scope}: when checked, the \
                      auto normalization also combines the runs of each window \
                      through NeuNorm every time a new NeXus shows up. Unchecked \
                      (the default for everybody), the auto normalization only \
                      normalizes each run on its own and this section is hidden.",
-                );
+                ));
             if response.changed() {
                 self.set_rolling_enabled(opted_in);
             }
@@ -4049,17 +4128,18 @@ impl MonitorApp {
         };
         // Heading (opt-in box) + view switch (table / acquisition timeline).
         ui.horizontal(|ui| {
+            let scope = self.opt_in_scope();
             let mut opted_in = self.live_enabled();
             let response = ui
                 .checkbox(&mut opted_in, theme::section_heading(&heading))
-                .on_hover_text(
-                    "Opt-in, saved in the shared configuration: when checked, the \
+                .on_hover_text(format!(
+                    "Opt-in, {scope}: when checked, the \
                      auto normalization normalizes every upcoming run on its own \
                      from here, as soon as its corrected data is complete (auto \
                      normalization ON + configuration selected). Unchecked (the \
                      default for everybody), no run is normalized one by one from \
                      this app and this section is hidden.",
-                );
+                ));
             if response.changed() {
                 self.set_live_enabled(opted_in);
             }
@@ -4067,8 +4147,8 @@ impl MonitorApp {
             let mut live_ob = self.live_open_beams_enabled();
             let ob_response = ui
                 .checkbox(&mut live_ob, "🔆 Live open beams")
-                .on_hover_text(
-                    "Opt-in, saved in the shared configuration, independent of the \
+                .on_hover_text(format!(
+                    "Opt-in, {scope}, independent of the \
                      flag above: when checked, the configuration's open beams are \
                      replaced on their own by the newest complete open-beam run(s) \
                      as soon as they land, no \"⇄ replace by…\" needed — e.g. runs \
@@ -4079,7 +4159,7 @@ impl MonitorApp {
                      (a previous scan step) is left out rather than mixed in. \
                      Unchecked (the default), only \"⇄ replace by…\" on a row \
                      switches them.",
-                );
+                ));
             if ob_response.changed() {
                 self.set_live_open_beams_enabled(live_ob);
             }
@@ -4087,8 +4167,8 @@ impl MonitorApp {
             let mut combine = self.combine_enabled();
             let combine_response = ui
                 .checkbox(&mut combine, "⧉ Combine consecutive runs")
-                .on_hover_text(
-                    "Opt-in, saved in the shared configuration, independent of the \
+                .on_hover_text(format!(
+                    "Opt-in, {scope}, independent of the \
                      other flags: when checked, every new sample run is normalized \
                      TOGETHER with the consecutive runs before it acquired with the \
                      same settings — run 1234 on its own, then 1234+1235 when 1235 \
@@ -4101,7 +4181,7 @@ impl MonitorApp {
                      goes to its own folder, Run_<first>_to_<last> in the first \
                      run's folder name; every earlier result is kept. Unchecked \
                      (the default), every run is normalized on its own.",
-                );
+                ));
             if combine_response.changed() {
                 self.set_combine_enabled(combine);
             }

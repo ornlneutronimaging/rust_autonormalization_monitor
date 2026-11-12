@@ -175,6 +175,28 @@ fn set_value_impl(path: &Path, key: &str, value: &str, append: bool) -> Result<(
     fs::write(path, new_content).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// Can the current user write (or, when it does not exist yet, create) the
+/// shared configuration file? Only the instrument team can: for everybody
+/// else the file is read-only, and the tool must not offer what it cannot
+/// save. Checked with `access(2)`, so nothing is touched on disk.
+pub fn is_writable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    // The file itself, or the closest existing folder it would be created in.
+    let target = if path.exists() {
+        Some(path)
+    } else {
+        path.ancestors().skip(1).find(|p| p.is_dir())
+    };
+    let Some(target) = target else {
+        return false;
+    };
+    let Ok(c_path) = std::ffi::CString::new(target.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated string for the call.
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 }
+}
+
 /// Set the `activate` flag (written as lowercase `true`/`false`).
 pub fn set_activate(path: &Path, activate: bool) -> Result<(), String> {
     set_value(path, "activate", if activate { "true" } else { "false" })
@@ -281,6 +303,24 @@ last_modified_by: j35
         let path = dir.join("autoreduction.cfg");
         fs::write(&path, SAMPLE).unwrap();
         path
+    }
+
+    #[test]
+    fn is_writable_follows_the_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join("anm_test_writable");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = write_sample(&dir);
+        assert!(is_writable(&path));
+        // Not there yet, in a folder it can be created in.
+        assert!(is_writable(&dir.join("sub/autoreduction.cfg")));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(!is_writable(&path));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(!is_writable(&dir.join("sub/autoreduction.cfg")));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
